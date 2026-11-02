@@ -201,3 +201,43 @@ def test_soft_loss_grad_finite():
     mloss = MatryoshkaLoss((6, 3), num_classes=3, arc_weight=0.0)
     total, logs = mloss(emb.detach().clone().requires_grad_(True), label, sim, aux=aux, kernel=tk)
     assert torch.allclose(total, loss.detach()) and set(logs) == {'siglip'}
+
+
+def test_siglip_stats_soft_path_only():
+    """R3: 软目标路径记录 pos_w (同 label 非自对中 w>0 的比例) 与 mean_t (这些 w>0 对的平均目标); 旧路径不产生。"""
+    emb, sim = _setup()
+    label = torch.tensor([0, 0, 0, 0, 1, 1, 2, 2])
+    day = [0.0, 300, 400, 0, 0, 10, 0, 0]
+    fam = [1, 2, 3, 1, 1, 2, 1, 1]   # (0,3) 同 family -> w=0; (6,7) 同 family -> w=0
+    aux = _aux(day, fam)
+    G = 21
+    curves = torch.stack([torch.ones(G), torch.linspace(1, 0, G)])
+    for mode in ('window', 'kernel'):
+        tk = TimeKernel(mode, window_days=365.0, curves=curves)
+        a = dict(aux, curve=torch.ones(8, dtype=torch.int64))
+        loss_mod = GatheredSigLIP()
+        loss_mod(emb, label, sim, aux=a, kernel=tk)
+        t, w = tk.pair_targets(label, label, a, a)
+        n_same = n_pos = 0
+        t_sum = 0.0
+        for i in range(8):
+            for j in range(8):
+                if i != j and label[i] == label[j]:
+                    n_same += 1
+                    if w[i, j] > 0:
+                        n_pos += 1
+                        t_sum += t[i, j].item()
+        st = loss_mod.stats
+        assert set(st) == {'pos_w', 'mean_t'}
+        assert abs(st['pos_w'].item() - n_pos / n_same) < 1e-6, mode
+        assert abs(st['mean_t'].item() - t_sum / n_pos) < 1e-6, mode
+        assert not st['pos_w'].requires_grad
+    # window: 同 label 非自对 16 个; 屏蔽 (0,3)(3,0)(6,7)(7,6) 同 family, (0,2)(2,0)(2,3)(3,2) 差 400 -> 8/16
+    m = GatheredSigLIP()
+    m(emb, label, sim, aux=aux, kernel=TimeKernel('window'))
+    assert abs(m.stats['pos_w'].item() - 0.5) < 1e-6 and abs(m.stats['mean_t'].item() - 1.0) < 1e-6
+    m(emb, label, sim)   # 旧路径: 不产生统计
+    assert m.stats is None
+    m2 = GatheredSigLIP()
+    m2(emb, label, sim, aux=aux, kernel=None)
+    assert m2.stats is None

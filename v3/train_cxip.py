@@ -117,7 +117,8 @@ def _ids(df, key):
     return encode_ids(col.values)
 
 
-def make_train_loader(dc, df, ids, seed, steps, start_batch=0):
+def make_train_loader(dc, df, ids, seed, steps, start_batch=0, time=None):
+    """time: 逐样本 day (float); 仅 data.time_sample 设为 'near' / 'spread' 时使用。"""
     from v3.data.indexed_tar import IndexedTarDataset
     from v3.data.pk_sampler import PKBatchSampler
     rank, world = (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
@@ -128,7 +129,8 @@ def make_train_loader(dc, df, ids, seed, steps, start_batch=0):
                              cross_ids=ids['cross'], cross_frac=dc.get('cross_frac', 0.0) if ids['cross'] is not None else 0.0,
                              cross_size=dc.get('cross_size', 4), avoid_same=ids['avoid'],
                              rank=rank, world_size=world, seed=seed, num_batches=steps, start_batch=start_batch,
-                             spread=ids['spread'])
+                             spread=ids['spread'], time=time, time_mode=dc.get('time_sample'),
+                             near_days=dc.get('near_days', 365.0))
     return DataLoader(ds, batch_sampler=sampler, num_workers=dc.get('workers', 16), collate_fn=train_collate,
                       pin_memory=True, persistent_workers=True, prefetch_factor=4)
 
@@ -222,15 +224,21 @@ def run_eval(model, sets, sim):
 
 # ---------------- train ----------------
 class TrainWrapper(nn.Module):
-    def __init__(self, model, loss_fn, debiaser=None):
+    def __init__(self, model, loss_fn, debiaser=None, kernel=None):
         super().__init__()
         self.model = model
         self.loss_fn = loss_fn
         self.debiaser = debiaser  # v3.debias.Debiaser: 擦除器在 DDP 包装内, 梯度随主干一起 all-reduce
+        self.kernel = kernel  # v3.time_kernel.TimeKernel (loss.time.mode != 'none'); None = v3 的 0/1 目标
 
-    def forward(self, x, y, targets=None):
+    def forward(self, x, y, targets=None, aux=None):
         out = self.model(x)
-        loss, logs = self.loss_fn(out['embedding'], y, self.model.sim)
+        if aux is None:  # 旧路径: 调用与 v3 完全相同
+            loss, logs = self.loss_fn(out['embedding'], y, self.model.sim)
+        else:
+            loss, logs = self.loss_fn(out['embedding'], y, self.model.sim, aux=aux, kernel=self.kernel)
+            if self.loss_fn.siglip.stats:  # 软目标统计: pos_w / mean_t
+                logs.update(self.loss_fn.siglip.stats)
         if self.debiaser is not None:
             l_db, db_logs = self.debiaser(out['embedding'], targets)
             loss = loss + l_db
@@ -339,6 +347,22 @@ def main():
     dc, mc, lc, oc, ec = cfg['data'], cfg['model'], cfg['loss'], cfg['optim'], cfg.get('eval', {})
 
     df, num_classes, ids, aux = load_train_df(dc)
+    time_sample = dc.get('time_sample')
+    if time_sample:
+        assert 'day' in aux and np.isfinite(aux['day']).all(), 'data.time_sample needs a finite data.time_key column'
+    sample_time = aux['day'] if time_sample else None
+    tc = lc.get('time') or {}
+    kernel = aux_t = None
+    if tc.get('mode', 'none') != 'none':  # 时间核: 逐样本 aux (CPU 张量, 每步按 idx 取) + TimeKernel
+        from v3.time_kernel import TimeKernel, sample_aux
+        assert 'day' in aux and 'family' in aux, 'loss.time needs data.time_key and data.family_key'
+        assert np.isfinite(aux['day']).all(), 'loss.time: aux day has non-finite values'
+        assert (aux['family'] >= 0).all(), 'loss.time: aux family has negative (missing) values'
+        aux_np, curves = sample_aux(df, df['label'].values, tc, aux)
+        aux_t = {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in aux_np.items()}
+        kernel = TimeKernel(tc['mode'], window_days=tc.get('window_days', 365.0),
+                            curves=None if curves is None else torch.from_numpy(curves)).cuda()
+        log(f'time kernel {tc} aux {sorted(aux_t)} curves {None if curves is None else curves.shape}')
     counts = np.bincount(df['label'].values, minlength=num_classes)
     global_bs = dc['P'] * dc['K']
     total_steps = int(oc['total_samples'] // global_bs)
@@ -379,7 +403,7 @@ def main():
     bb_trainable = [p for p in backbone.parameters() if p.requires_grad]
     trainable_keys = {f'backbone.{n}' for n, p in backbone.named_parameters() if p.requires_grad}
     bb_first = backbone.first_trainable
-    wrapper = TrainWrapper(model, loss_fn, debiaser)
+    wrapper = TrainWrapper(model, loss_fn, debiaser, kernel)
 
     def make_ddp():
         if world == 1:
@@ -412,7 +436,8 @@ def main():
                 log(f'step {start}: res -> {res}')
                 if res > res_phases[k - 1][1]:
                     backbone.set_grad_checkpointing(True)  # token 变多, 换成全量 checkpointing
-            it = iter(make_train_loader(dict(dc, res=res), df, ids, cfg.get('seed', 0), total_steps, start_batch=start))
+            it = iter(make_train_loader(dict(dc, res=res), df, ids, cfg.get('seed', 0), total_steps, start_batch=start,
+                                        time=sample_time))
             for b in range(start, end):
                 yield b, next(it)
             del it
@@ -467,8 +492,12 @@ def main():
         if concepts is not None:
             targets = concepts.batch(idx, x.device)
             debiaser.ramp = min(1.0, step / max(1, db.get('ramp_steps', 200)))
+        aux_b = None
+        if aux_t is not None:
+            ti = torch.from_numpy(np.asarray(idx, dtype=np.int64))
+            aux_b = {k: v[ti].cuda(non_blocking=True) for k, v in aux_t.items()}
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            loss, logs = ddp(x, y, targets)
+            loss, logs = ddp(x, y, targets, aux_b)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_([p for g in opt.param_groups for p in g['params']], oc.get('grad_clip', 1.0))
         opt.step()

@@ -88,6 +88,7 @@ class GatheredSigLIP(nn.Module):
     def __init__(self, gather: bool = True):
         super().__init__()
         self.gather = gather
+        self.stats = None  # 软目标路径的无梯度统计 (pos_w, mean_t); 旧路径为 None
 
     def forward(self, emb, label, sim_module, aux=None, kernel=None):
         """aux: 本地 batch 的张量 dict ('day', 'family', ...); kernel: TimeKernel。任一为 None -> 原 0/1 目标。"""
@@ -110,8 +111,19 @@ class GatheredSigLIP(nn.Module):
         self_mask = weight
         idx = torch.arange(len(z), device=z.device)
         self_mask[idx, idx + offset] = 0
+        self.stats = self._stats(label, y_all, target, self_mask, idx, offset) if soft else None
         loss = F.binary_cross_entropy_with_logits(logits, target, weight=self_mask, reduction='sum')
         return loss / self_mask.sum()
+
+    @staticmethod
+    @torch.no_grad()
+    def _stats(label, y_all, target, weight, idx, offset):
+        """本地行 × 全局列的同 label 非自对中: pos_w = w>0 的比例, mean_t = 这些 w>0 对的平均目标。"""
+        same = label[:, None] == y_all[None]
+        same[idx, idx + offset] = False
+        pos = same & (weight > 0)
+        n_pos = pos.sum()
+        return dict(pos_w=n_pos / same.sum().clamp(min=1), mean_t=target[pos].sum() / n_pos.clamp(min=1))
 
 
 class MatryoshkaLoss(nn.Module):
