@@ -50,7 +50,8 @@ def run(a) -> None:
         names[key] = str(m.loc[m['artist'] == r['artist'], 'label_name'].iloc[0])
         index[key] = dict(speed=r['speed'], tau08=float(r['tau08']), span_years=float(r['span_years']),
                           n_points=int(r['n_points']), n_images=int(len(rows)),
-                          n_conflict=int(rows['date_conflict'].sum()))
+                          n_conflict=int(rows['date_conflict'].sum()),
+                          n_conflict_dropped=int(rows.attrs.get('n_conflict_dropped', 0)))
         print(f'[sheets] {key} {index[key]}', flush=True)
     (out / 'names_private.json').write_text(json.dumps(names, indent=1, ensure_ascii=False))
     (out / 'sheets_index.json').write_text(json.dumps(index, indent=1))

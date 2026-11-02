@@ -16,7 +16,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 from v3.eval import bench2, dateest, era, featio
 from v3.scripts.drift_cli import _fit_df, load_set
@@ -44,7 +43,7 @@ def run(a) -> dict:
         thr, src = era.calibrate_conflict_thr(ann['conflict_score'].to_numpy()), f'calibrated_p99:{a.set}/{a.split}'
     else:
         thr, src = float(a.conflict_thr), 'cli'
-    ann['date_conflict'] = np.nan_to_num(ann['conflict_score'].to_numpy(), nan=-np.inf) > thr
+    ann['date_conflict'] = era.conflict_flags(ann['conflict_score'].to_numpy(), thr)
     print(f'[era] style_year for {n_est}/{len(ann)} images; conflict thr {thr:.4f} ({src}), '
           f'flagged {int(ann["date_conflict"].sum())}', flush=True)
 
@@ -54,7 +53,7 @@ def run(a) -> dict:
           flush=True)
 
     met = era.bench2_date_metrics(df_full, feats_full, a.split, a.set, inject_dir=a.inject_dir)
-    err_c = dateest.date_errors(ann['style_year'].to_numpy(), ann['year'].to_numpy(), _reliable(d))
+    err_c = dateest.date_errors(ann['style_year'].to_numpy(), ann['year'].to_numpy(), era.reliable_dates(d))
     met['date_mae_content'] = float(np.nanmean(err_c)) if np.isfinite(err_c).any() else None
     print(f'[era] date_mae {met["date_mae"]}  date_mae_content {met["date_mae_content"]}  '
           f'inject_auroc/bad_date {met["inject_auroc/bad_date"]}', flush=True)
@@ -69,11 +68,6 @@ def run(a) -> dict:
     (out / 'config.json').write_text(json.dumps(cfg, indent=1))
     print(f'[era] wrote {out} {time.time() - t0:.0f}s', flush=True)
     return cfg
-
-
-def _reliable(d: pd.DataFrame) -> np.ndarray:
-    s = d['date_source']
-    return (s.notna() & (s != bench2.UPLOAD_SOURCE)).to_numpy()
 
 
 def main(argv=None):

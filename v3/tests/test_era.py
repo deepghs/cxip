@@ -127,3 +127,25 @@ def test_render_sheet_smoke():
 
 def test_label_truncates_not_rounds():
     assert era._fmt(2012.97) == '2012.9' and era._fmt(2013.0) == '2013.0' and era._fmt(float('nan')) == '-'
+
+
+def test_sheet_rows_keeps_conflicts_first():
+    n = 20
+    conf = np.zeros(n, bool)
+    conf[[3, 11, 17]] = True
+    df = pd.DataFrame(dict(sample_key=[f's{i}' for i in range(n)], rating='s', year=np.full(n, 2015.3),
+                           style_year=0.0, date_conflict=conf))
+    for seed in range(5):
+        r = era.sheet_rows(df, max_per_year=5, seed=seed)
+        assert len(r) == 5 and {'s3', 's11', 's17'} <= set(r['sample_key']) and r.attrs['n_conflict_dropped'] == 0
+    r = era.sheet_rows(df, max_per_year=2, seed=0)         # 冲突图多于名额: 只留冲突图, 并记录丢掉的个数
+    assert len(r) == 2 and r['date_conflict'].all() and r.attrs['n_conflict_dropped'] == 1
+    assert list(era.sheet_rows(df, 5, 0)['sample_key']) == list(era.sheet_rows(df, 5, 0)['sample_key'])
+
+
+def test_flag_and_reliable_helpers():
+    assert list(era.conflict_flags([1.0, 5.0, np.nan, 3.0], 3.0)) == [False, True, False, False]
+    df = pd.DataFrame(dict(date_source=['twitter', 'danbooru_upload', None, 'pixiv']))
+    assert list(era.reliable_dates(df)) == [True, False, False, True]
+    with pytest.raises(ValueError):
+        era.calibrate_conflict_thr([np.nan, np.nan])

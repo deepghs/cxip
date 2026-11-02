@@ -43,17 +43,29 @@ def annotate(df: pd.DataFrame, feats, k: int = 5, temp: float = 10.0, conflict_t
     est = dateest.style_dates(feats, lab, t, df['date_day'].to_numpy(), family, k=k, temp=temp,
                               min_candidates=bench2.DATE_KW['min_candidates'], block=_block(df))
     score = dateest.conflict_scores(est, t, lab)
-    flag = np.zeros(len(df), bool) if conflict_thr is None else (np.nan_to_num(score, nan=-np.inf) > conflict_thr)
+    flag = np.zeros(len(df), bool) if conflict_thr is None else conflict_flags(score, conflict_thr)
     return pd.DataFrame(dict(sample_key=df['sample_key'].to_numpy(), year=t, date_source=_col(df, 'date_source'),
                              medium=_col(df, 'medium'), style_year=est, conflict_score=score, date_conflict=flag),
                         columns=COLUMNS)
+
+
+def conflict_flags(scores, thr: float) -> np.ndarray:
+    """date_conflict 规则: 分数 > thr (NaN 不标记)"""
+    return np.nan_to_num(np.asarray(scores, dtype=np.float64), nan=-np.inf) > thr
+
+
+def reliable_dates(df: pd.DataFrame) -> np.ndarray:
+    """可靠日期掩码 (同 bench2.evaluate_set): 有来源且不是 upload 兜底日期"""
+    src = df['date_source']
+    return (src.notna() & (src != bench2.UPLOAD_SOURCE)).to_numpy()
 
 
 def calibrate_conflict_thr(scores) -> float:
     """非 NaN 分数的第 99 百分位 (1% 标记率; spec §8 留给实施者的值)"""
     s = np.asarray(scores, dtype=np.float64)
     s = s[np.isfinite(s)]
-    assert len(s), 'no finite conflict scores'
+    if not len(s):
+        raise ValueError('no finite conflict scores')
     return float(np.percentile(s, 99))
 
 
@@ -76,8 +88,7 @@ def bench2_date_metrics(df_full: pd.DataFrame, feats_full, split: str | None, se
     uniq, lab = np.unique(d['label'].to_numpy(), return_inverse=True)
     lab, A = lab.astype(np.int64), len(uniq)
     t = d['t_year'].to_numpy(np.float64)
-    src = d['date_source']
-    reliable = (src.notna() & (src != bench2.UPLOAD_SOURCE)).to_numpy()
+    reliable = reliable_dates(d)
     est = dateest.style_dates(f_full[keep], lab, t, d['date_day'].to_numpy(), d['family'].to_numpy(), **bench2.DATE_KW)
     s, c = dateest.per_artist_mean(dateest.date_errors(est, t, reliable), lab, A)
     out = dict(date_mae=float(s.sum() / c.sum()) if c.sum() > 0 else None, n_date_images=int(c.sum()))
@@ -98,29 +109,41 @@ def select_artists(art: pd.DataFrame, n: int = 9, min_span: float = 6.0, seed: i
     按 τ0.8 升序分三份 (小 τ = 漂移快), 各随机取 n/3 个 (n 不整除时前几份多一个), 返回带 speed 列的行 (快 / 中 / 慢)."""
     ok = art[(art['span_years'] >= min_span) & ~art['fallback'] & np.isfinite(art['tau08'])]
     ok = ok.sort_values(['tau08', 'artist'], kind='stable').reset_index(drop=True)
-    assert len(ok) >= n, f'only {len(ok)} eligible artists for {n} sheets'
+    if len(ok) < n:
+        raise ValueError(f'only {len(ok)} eligible artists for {n} sheets')
     rng = np.random.default_rng(seed)
     picks = []
     for i, (part, name) in enumerate(zip(np.array_split(np.arange(len(ok)), 3), SPEEDS)):
         m = n // 3 + (i < n % 3)
-        assert len(part) >= m, f'{name} tertile has only {len(part)} artists'
+        if len(part) < m:
+            raise ValueError(f'{name} tertile has only {len(part)} artists')
         sel = np.sort(rng.choice(part, m, replace=False))
         picks.append(ok.iloc[sel].assign(speed=name))
     return pd.concat(picks, ignore_index=True)
 
 
 def sheet_rows(df: pd.DataFrame, max_per_year: int = 8, seed: int = 0) -> pd.DataFrame:
-    """一个画师的图 (需要 rating, year) -> 只留 g / s, 每个整数年最多 max_per_year 张 (固定种子随机取), 按 year 升序"""
+    """一个画师的图 (需要 rating, year; date_conflict 可缺) -> 只留 g / s, 每个整数年最多 max_per_year 张:
+    date_conflict 的图优先保留, 剩余名额固定种子随机取; 按 year 升序. 被丢掉的冲突图数记在 .attrs['n_conflict_dropped']."""
     d = df[df['rating'].isin(SHEET_RATINGS)].reset_index(drop=True)
+    conflict = d['date_conflict'].to_numpy(bool) if 'date_conflict' in d.columns else np.zeros(len(d), bool)
     rng = np.random.default_rng(seed)
     yr = np.floor(d['year'].to_numpy()).astype(int)
-    keep = []
+    keep, dropped = [], 0
     for y in np.unique(yr):
         idx = np.flatnonzero(yr == y)
         if len(idx) > max_per_year:
-            idx = np.sort(rng.choice(idx, max_per_year, replace=False))
+            c, rest = idx[conflict[idx]], idx[~conflict[idx]]
+            if len(c) >= max_per_year:
+                pick = np.sort(rng.choice(c, max_per_year, replace=False))
+            else:
+                pick = np.sort(np.r_[c, rng.choice(rest, max_per_year - len(c), replace=False)])
+            dropped += int(conflict[idx].sum() - conflict[pick].sum())
+            idx = pick
         keep.extend(idx)
-    return d.iloc[keep].sort_values('year', kind='stable').reset_index(drop=True)
+    out = d.iloc[keep].sort_values('year', kind='stable').reset_index(drop=True)
+    out.attrs['n_conflict_dropped'] = dropped
+    return out
 
 
 def _fmt(x) -> str:
