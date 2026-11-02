@@ -493,3 +493,91 @@ def test_markdown_run_level_header_claims_ci_only_for_dict():
     old = dict(models=['a'], split='test', sets={}, threshold_transfer={'a': dict(max_cross_f1_loss=0.05)})
     assert 'G2 CI = artist bootstrap' in markdown(new)
     assert 'G2 CI = artist bootstrap' not in markdown(old) and 'no CI' in markdown(old)
+
+
+# ---------------------------------------------------------------- multi-reference paired diffs (CSIP v4 plan 2, task 7)
+def test_multi_ref_diffs(tmp_path):
+    df, f = _set()
+    rng = np.random.default_rng(3)
+    ms = [B2.ModelFeats(n, {'s': f + k * 0.5 * rng.standard_normal(f.shape)}, 10.0, -5.0, 0.0)
+          for k, n in enumerate('abc')]
+    kw = dict(n_boot=30, inject_dir=tmp_path, clustering_kw=dict(reduces=(None,)))
+    r0 = B2.evaluate_set('s', df, ms, 'dev', **kw)
+    r1 = B2.evaluate_set('s', df, ms, 'dev', refs=['a', 'b'], **kw)
+    assert set(r0['diff']) == {'b-vs-a', 'c-vs-a'}                                  # default = first model only
+    assert set(r1['diff']) == {'b-vs-a', 'c-vs-a', 'a-vs-b', 'c-vs-b'}
+    assert r1['diff']['c-vs-a'] == r0['diff']['c-vs-a'] and r1['diff']['b-vs-a'] == r0['diff']['b-vs-a']   # bit-identical
+    d = r1['diff']
+    n_chk = 0
+    for k, v in d['a-vs-b'].items():                                                # antisymmetric point estimates
+        if v['point'] is not None and np.isfinite(v['point']):
+            assert v['point'] == pytest.approx(-d['b-vs-a'][k]['point'], abs=1e-12)
+            n_chk += 1
+    assert n_chk > 10
+    assert d['c-vs-b']['pr_auc/<1y']['point'] == pytest.approx(
+        r1['c']['pr_auc/<1y']['point'] - r1['b']['pr_auc/<1y']['point'], abs=1e-12)
+    with pytest.raises(AssertionError):
+        B2.evaluate_set('s', df, ms, 'dev', refs=['zz'], **kw)
+
+
+def test_multi_ref_threshold_transfer_and_run(tmp_path):
+    hs, boot = _g2_inputs(tmp_path, models=('a', 'b', 'c'))
+    t0 = B2.threshold_transfer(hs, {}, boot=boot)
+    t1 = B2.threshold_transfer(hs, {}, boot=boot, refs=['a', 'b'])
+    assert set(t0['diff']) == {'b-vs-a', 'c-vs-a'}
+    assert set(t1['diff']) == {'b-vs-a', 'c-vs-a', 'a-vs-b', 'c-vs-b'}
+    assert t1['diff']['c-vs-a'] == t0['diff']['c-vs-a']
+    x, y = t1['diff']['a-vs-b']['max_cross_f1_loss'], t1['diff']['b-vs-a']['max_cross_f1_loss']
+    assert x['point'] == pytest.approx(-y['point'], abs=1e-12) and x['n_valid'] == 40
+    assert B2.threshold_transfer(hs, {}, boot=boot, ref='b')['diff'].keys() == {'a-vs-b', 'c-vs-b'}   # legacy arg still works
+
+
+def test_run_refs_end_to_end(tmp_path, monkeypatch):
+    b1, f1 = _sep_set(seed=0)
+    b2, f2 = _sep_set(seed=1)
+    data = {'bench2_b1': b1, 'bench2_b2': b2, 'csip_eval_public': b2[['sample_key', 'label']]}
+    monkeypatch.setattr(B2, 'load_set', lambda name: (data[name], None))
+    monkeypatch.setattr(B2, 'reference_population', lambda: (np.full(10, 9.0), np.full(10, 2011.0)))
+    rng = np.random.default_rng(5)
+    ms = [B2.ModelFeats(n, {'bench2_b1': f1 + k * 0.3 * rng.standard_normal(f1.shape),
+                            'bench2_b2': f2 + k * 0.3 * rng.standard_normal(f2.shape),
+                            'csip_eval_public': f2}, 10.0, -5.0, 0.3) for k, n in enumerate('abc')]
+    kw = dict(split='test', legacy=('csip_eval_public',), n_boot=10, inject_dir=tmp_path, log=lambda *a: None)
+    r0 = B2.run(ms, **kw)
+    r1 = B2.run(ms, refs=['b', 'c'], **kw)
+    assert r1['refs'] == ['b', 'c'] and r0['refs'] == ['a']
+    for s in ('bench2_b1', 'bench2_b2'):
+        assert set(r1['sets'][s]['diff']) == {'a-vs-b', 'c-vs-b', 'a-vs-c', 'b-vs-c'}
+    assert set(r1['threshold_transfer']['diff']) == {'a-vs-b', 'c-vs-b', 'a-vs-c', 'b-vs-c'}
+    r2 = B2.run(ms, refs=['a', 'b'], **kw)
+    assert r2['sets']['bench2_b1']['diff']['c-vs-a'] == r0['sets']['bench2_b1']['diff']['c-vs-a']
+    assert r2['threshold_transfer']['diff']['c-vs-a'] == r0['threshold_transfer']['diff']['c-vs-a']
+    import json
+    json.dumps(r1)
+
+
+def test_cli_refs_and_markdown_columns(tmp_path, monkeypatch):
+    import json
+    from v3.scripts import bench2_eval
+    df, f = _sep_set()
+    monkeypatch.setattr(B2, 'load_set', lambda name: (df, None))
+    rng = np.random.default_rng(1)
+    args = []
+    for k, m in enumerate('abc'):
+        (tmp_path / m).mkdir()
+        np.savez(tmp_path / m / 'bench2_b1.npz', feats=(f + k * 0.3 * rng.standard_normal(f.shape)).astype(np.float16),
+                 sample_key=df.sample_key.values.astype(str))
+        args += ['--model', m, str(tmp_path / m), '10', '-5', '0.3']
+    base = args + ['--split', 'test', '--n-boot', '5', '--sets', 'bench2_b1', '--legacy']
+    with pytest.raises(SystemExit):
+        bench2_eval.main(base + ['--refs', 'zz', '--out', str(tmp_path / 'bad.json')])
+    out, md = tmp_path / 'r.json', tmp_path / 'r.md'
+    bench2_eval.main(base + ['--refs', 'a', 'c', '--out', str(out), '--md', str(md)])
+    res = json.loads(out.read_text())
+    assert res['refs'] == ['a', 'c']
+    assert set(res['sets']['bench2_b1']['diff']) == {'b-vs-a', 'c-vs-a', 'a-vs-c', 'b-vs-c'}
+    assert '| metric | a | b | c | b − a | c − a | a − c | b − c |' in md.read_text()
+    out2, md2 = tmp_path / 'r2.json', tmp_path / 'r2.md'
+    bench2_eval.main(base + ['--out', str(out2), '--md', str(md2)])                 # default = old layout
+    assert '| metric | a | b | c | b − a | c − a |' in md2.read_text()
+    assert set(json.loads(out2.read_text())['sets']['bench2_b1']['diff']) == {'b-vs-a', 'c-vs-a'}

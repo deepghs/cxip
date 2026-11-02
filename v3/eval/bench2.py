@@ -262,14 +262,25 @@ def _load_inject(inject_dir, name, df_full: pd.DataFrame, split_labels: np.ndarr
     return out
 
 
+def resolve_refs(names: list, refs=None) -> list:
+    """配对差的参照模型列表: None -> [第一个模型] (旧行为); 否则须全部在 names 里, 去重保序"""
+    refs = [names[0]] if refs is None else list(dict.fromkeys(refs))
+    bad = [r for r in refs if r not in names]
+    assert refs and not bad, f'refs {bad} not among models {names}'
+    return refs
+
+
 def _collapse(h: T.ArtistHists) -> T.ArtistHists:
     return T.ArtistHists(h.pos.sum(0, keepdims=True), h.neg.sum(0, keepdims=True), h.scale, h.bias)
 
 
 def evaluate_set(name: str, df: pd.DataFrame, models: list[ModelFeats], split: str, n_boot: int = 1000, seed: int = 0,
                  reweight: tuple | None = None, inject_dir=BENCH / 'inject', *, cross_source: bool = False,
-                 clustering_kw: dict | None = None, hists_out: dict | None = None, boot_out: dict | None = None) -> dict:
-    """reweight = (ref_span, ref_debut_year) 参考总体 (画师级); cross_source: 只用 source == 'pixiv' (rows / 查询) x
+                 clustering_kw: dict | None = None, hists_out: dict | None = None, boot_out: dict | None = None,
+                 refs: list | None = None) -> dict:
+    """refs: 配对差的参照模型名列表 (默认 [第一个模型]); 对每个参照 r 输出 diff['{m}-vs-{r}'] (所有 m != r),
+    所有参照共用同一个 W, 所以对任意参照的差都只是已有抽样值之差.
+    reweight = (ref_span, ref_debut_year) 参考总体 (画师级); cross_source: 只用 source == 'pixiv' (rows / 查询) x
     source == 'danbooru' (cols / 库) 的图对 (通用的跨来源能力; 原用于已取消的 B3-P1).
     hists_out: 若给出, 写入 {model: 按画师求和后的 ArtistHists} (供 threshold_transfer).
     boot_out: 若给出, 写入 W (本集合所有模型共用的 (n_boot, A) 抽样矩阵), pos / neg: {model: (A, N_BINS) int64}
@@ -278,6 +289,7 @@ def evaluate_set(name: str, df: pd.DataFrame, models: list[ModelFeats], split: s
     A == 0 时 boot_out 不写."""
     for m in models:
         assert m.name not in RESERVED, f'model name {m.name!r} is reserved'
+    refs = resolve_refs([m.name for m in models], refs)
     df_full = df.reset_index(drop=True)
     df_full = df_full.assign(family=_family_codes(df_full))
     keep = (df_full['split'] == split).to_numpy() if 'split' in df_full.columns else np.ones(len(df_full), bool)
@@ -316,7 +328,7 @@ def evaluate_set(name: str, df: pd.DataFrame, models: list[ModelFeats], split: s
                 cross_source=bool(cross_source))
     res: dict = dict(name=name, split=split, composition=comp)
     if A == 0:
-        res.update({m.name: {} for m in models}, diff={f'{m.name}-vs-{models[0].name}': {} for m in models[1:]},
+        res.update({m.name: {} for m in models}, diff={f'{m.name}-vs-{r}': {} for r in refs for m in models if m.name != r},
                    inject={})
         return res
 
@@ -408,9 +420,8 @@ def evaluate_set(name: str, df: pd.DataFrame, models: list[ModelFeats], split: s
         points[m.name], draws[m.name] = pt, dr
         res[m.name] = _summarize(pt, dr, n_boot)
 
-    ref = models[0].name
-    res['diff'] = {f'{m.name}-vs-{ref}': _paired(points[ref], draws[ref], points[m.name], draws[m.name], n_boot)
-                   for m in models[1:]}
+    res['diff'] = {f'{m.name}-vs-{r}': _paired(points[r], draws[r], points[m.name], draws[m.name], n_boot)
+                   for r in refs for m in models if m.name != r}
     if split == 'dev':
         res['clustering'] = clus if not cross_source else dict(skipped='cross_source set')
     return res
@@ -486,9 +497,10 @@ def _diff_entry(pa, da, pb, db) -> dict:
 
 
 def threshold_transfer(sets: dict, thresholds: dict | None = None, fpr: float = 1e-3, g2_sets=G2_SETS,
-                       boot: dict | None = None, ref: str | None = None) -> dict:
+                       boot: dict | None = None, ref: str | None = None, refs: list | None = None) -> dict:
     """sets: {集合名: {模型名: ArtistHists}} (可以是按画师求和后的单行版本); thresholds: {模型名: 默认阈值 (score)};
-    boot: {集合名: evaluate_set 的 boot_out} (可缺); ref: 配对差的参照模型 (默认第一个模型).
+    boot: {集合名: evaluate_set 的 boot_out} (可缺); refs: 配对差的参照模型列表 (默认 [第一个模型]);
+    ref: 单个参照 (旧参数, refs 未给时用; 不在模型里则回退第一个模型, 旧行为).
     返回 {模型名: {per_set, drift (threshold_drift, 全部集合), max_cross_f1_loss {point, lo, hi, n_valid} (仅 G2 集合之间;
     CI 来自 g2_loss_draws, 无每画师数据时 lo / hi = None, n_valid = 0), max_cross_f1_loss_point (同 point, 旧的浮点字段),
     max_cross_f1_loss_sets, max_cross_f1_loss_boot_sets (被重采样的集合), fpr_transfer {'s->t': {fpr, recall,
@@ -553,9 +565,11 @@ def threshold_transfer(sets: dict, thresholds: dict | None = None, fpr: float = 
         res['fpr_transfer_nominal_fpr'] = fpr       # 源集合阈值 = FPR <= 该值的最低箱; 实际源 FPR 见各项 source_fpr
         out[m] = res
     if models:
-        ref = ref if ref in models else models[0]
-        out['diff'] = {f'{m}-vs-{ref}': {'max_cross_f1_loss': _diff_entry(g2_pt[ref], g2_dr[ref], g2_pt[m], g2_dr[m])}
-                       for m in models if m != ref}
+        if refs is None:
+            refs = [ref if ref in models else models[0]]
+        refs = resolve_refs(models, refs)
+        out['diff'] = {f'{m}-vs-{r}': {'max_cross_f1_loss': _diff_entry(g2_pt[r], g2_dr[r], g2_pt[m], g2_dr[m])}
+                       for r in refs for m in models if m != r}
     return out
 
 
@@ -587,9 +601,11 @@ def _legacy_hists(name: str, df: pd.DataFrame, models: list[ModelFeats]) -> dict
 
 def run(models: list[ModelFeats], split: str = 'dev', sets=('bench2_b1', 'bench2_b2'),
         legacy=('test100_0918', 'csip_eval_public', 'csip_unseen_v1'), n_boot: int = 1000, seed: int = 0,
-        inject_dir=BENCH / 'inject', log=print, dfs: dict | None = None, g2_sets=G2_SETS) -> dict:
+        inject_dir=BENCH / 'inject', log=print, dfs: dict | None = None, g2_sets=G2_SETS,
+        refs: list | None = None) -> dict:
     """dfs: 可选的已读取集合 {集合名: df} (CLI 读特征时已经读过); 缺的集合用 load_set 读;
-    g2_sets: 传给 threshold_transfer 的 G2 口径集合. 参照模型 = models[0].
+    g2_sets: 传给 threshold_transfer 的 G2 口径集合.
+    refs: 配对差的参照模型名列表 (默认 [models[0]]); out['refs'] 记录实际使用的参照.
     out['timing']['g2_bootstrap_s']: threshold_transfer 的总耗时 (主要是 G2 的 bootstrap)."""
     import time
     dfs = dfs or {}
@@ -597,7 +613,8 @@ def run(models: list[ModelFeats], split: str = 'dev', sets=('bench2_b1', 'bench2
     def get(s):
         return dfs[s] if s in dfs else load_set(s)[0]
 
-    out = dict(split=split, n_boot=n_boot, seed=seed, models=[m.name for m in models], sets={}, skipped={})
+    refs = resolve_refs([m.name for m in models], refs)
+    out = dict(split=split, n_boot=n_boot, seed=seed, models=[m.name for m in models], refs=refs, sets={}, skipped={})
     hists: dict = {}
     boot: dict = {}
     ref_pop = None
@@ -616,7 +633,8 @@ def run(models: list[ModelFeats], split: str = 'dev', sets=('bench2_b1', 'bench2
         hists[name], boot[name] = {}, {}
         log(f'[bench2] {name}: {len(df)} rows')
         out['sets'][name] = evaluate_set(name, df, models, split, n_boot=n_boot, seed=seed, reweight=rw,
-                                         inject_dir=inject_dir, hists_out=hists[name], boot_out=boot[name])
+                                         inject_dir=inject_dir, hists_out=hists[name], boot_out=boot[name],
+                                         refs=refs)
     for name in legacy:
         miss = [m.name for m in models if name not in m.feats]
         if miss:
@@ -626,7 +644,7 @@ def run(models: list[ModelFeats], split: str = 'dev', sets=('bench2_b1', 'bench2
         hists[name] = _legacy_hists(name, df, models)
     t0 = time.perf_counter()
     out['threshold_transfer'] = threshold_transfer(hists, {m.name: m.threshold for m in models}, g2_sets=g2_sets,
-                                                   boot=boot, ref=models[0].name)
+                                                   boot=boot, refs=refs)
     out['timing'] = dict(g2_bootstrap_s=round(time.perf_counter() - t0, 3))
     log(f'[bench2] threshold_transfer (G2 bootstrap, n_boot={n_boot}): {out["timing"]["g2_bootstrap_s"]:.1f} s')
     return out
