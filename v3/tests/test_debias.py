@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import torch
@@ -80,3 +82,43 @@ def test_conditional_targets_leave_one_out(monkeypatch):
     db = Debiaser(8, c, tag_weight=1.0, char_weight=1.0, hidden=16)
     loss, logs = db(torch.randn(5, 8, requires_grad=True), t)
     loss.backward()
+
+
+def test_parse_general_formats():
+    from v3.debias import parse_general
+    assert parse_general('1girl, black hair, smile') == ['1girl', 'black_hair', 'smile']
+    assert parse_general('1boy blue_shirt  open_mouth') == ['1boy', 'blue_shirt', 'open_mouth']
+    assert parse_general('') == [] and parse_general(None) == []
+
+
+def test_v2_general_format():
+    # vocab 用空格形式 ('black hair'), df 的 general 用 v2 格式 (空格分隔, 带下划线)
+    vocab = ['1girl', 'black hair', 'smile']
+    general = ['1girl black_hair', '1girl smile', None, 'smile']
+    packed, has, v = build_tag_targets(general, vocab)
+    assert v == vocab
+    bits = np.unpackbits(packed, axis=1, count=len(v))
+    assert bits.tolist() == [[1, 1, 0], [1, 0, 1], [0, 0, 0], [0, 0, 1]]
+    assert has.tolist() == [True, True, False, True]
+    assert bits[:, 1].tolist() == [1, 0, 0, 0]
+
+
+def test_v1_and_v2_formats_give_same_bits():
+    vocab = ['1girl', 'long_hair', 'red_eyes']
+    p1, h1, _ = build_tag_targets(['1girl, long hair, red eyes', '1girl, red eyes'], vocab)
+    p2, h2, _ = build_tag_targets(['1girl long_hair red_eyes', '1girl red_eyes'], vocab)
+    assert np.array_equal(p1, p2) and np.array_equal(h1, h2)
+
+
+def test_v2_tag_hits_real():
+    import pytest
+    p = Path('/scratch/cxip_v4/data/danbooru-artist-v2/index/train_ge30.parquet')
+    if not p.exists():
+        pytest.skip('v2 index not available')
+    import pyarrow.parquet as pq
+    gen = pq.read_table(p, columns=['general']).slice(0, 100_000)['general'].to_pylist()
+    packed, has, vocab = build_tag_targets(gen)
+    bits = np.unpackbits(packed, axis=1, count=len(vocab))
+    rate = bits.mean(0)
+    assert has.mean() > 0.5
+    assert rate.max() > 0.01 and rate.sum() > 1.0

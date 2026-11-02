@@ -35,23 +35,37 @@ STYLE_TAGS = {
 }
 
 
+def _norm_tag(t):
+    return t.replace(' ', '_')
+
+
+def parse_general(s):
+    """general 字符串 -> 下划线形式的 tag 列表。v1: "a, b c" (含 ', ' → 逗号分隔, 空格换成 _); v2: "a b_c" (空白切分)。"""
+    if not s:
+        return []
+    if ', ' in s:
+        return [_norm_tag(t.strip()) for t in s.split(', ') if t.strip()]
+    return s.split()
+
+
 def _tag_vocab(tag_vocab=None):
     if tag_vocab is None:
         tag_vocab = torch.load(BIAS_TARGETS, weights_only=True)['tag_names']
-    return [t for t in tag_vocab if t not in STYLE_TAGS]
+    return [t for t in tag_vocab if _norm_tag(t) not in STYLE_TAGS]
 
 
 def build_tag_targets(general, tag_vocab=None):
-    """general: 每样本 "a, b c, ..." 字符串 (可为 None)。返回 (packed (N, ceil(T/8)) uint8, has (N,) bool, vocab)。"""
+    """general: 每样本 v1 "a, b c, ..." 或 v2 "a b_c ..." 字符串 (可为 None)。
+    返回 (packed (N, ceil(T/8)) uint8, has (N,) bool, vocab); vocab 保持传入的写法, 匹配时两边都规范成下划线形式。"""
     vocab = _tag_vocab(tag_vocab)
-    pos = {t.replace('_', ' '): i for i, t in enumerate(vocab)}
+    pos = {_norm_tag(t): i for i, t in enumerate(vocab)}
     bits = np.zeros((len(general), len(vocab)), np.bool_)
     has = np.zeros(len(general), np.bool_)
     for n, g in enumerate(general):
         if not g:
             continue
         has[n] = True
-        for t in g.split(', '):
+        for t in parse_general(g):
             j = pos.get(t)
             if j is not None:
                 bits[n, j] = True

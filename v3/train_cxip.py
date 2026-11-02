@@ -73,7 +73,9 @@ def train_collate(batch):
 
 
 def load_train_df(dc):
-    """读训练索引 (可多个 parquet), 剔除开放集留出类与样本, 标签重映射为 0..C-1。"""
+    """读训练索引 (可多个 parquet), 剔除开放集留出类与样本, 标签重映射为 0..C-1。
+    返回 (df, 类数, ids, aux); aux 是逐样本数值数组 (与 df 行对齐): 'day' float64 = df[time_key], 'family' int64 = df[family_key],
+    配置里没给键 / 列不存在则不出现。这两列按数值读取, 不经 _ids (factorize 会让编号顺序与时间无关)。"""
     paths = dc['index'] if isinstance(dc['index'], (list, tuple)) else [dc['index']]
     df = pd.concat([pd.read_parquet(p) for p in paths], ignore_index=True)
     for p in paths:  # 记录索引指纹: 便于发现数据在实验之间被改动
@@ -90,7 +92,13 @@ def load_train_df(dc):
     df['label'], classes = pd.factorize(df['orig_label'], sort=True)
     ids = dict(group=_ids(df, dc.get('group_key')), cross=_ids(df, dc.get('cross_key')),
                avoid=_ids(df, dc.get('avoid_key')), spread=_ids(df, dc.get('spread_key')))
-    return df, len(classes), ids
+    aux = {}
+    tk, fk = dc.get('time_key'), dc.get('family_key')
+    if tk and tk in df.columns:
+        aux['day'] = pd.to_numeric(df[tk]).to_numpy(np.float64, na_value=np.nan)
+    if fk and fk in df.columns:
+        aux['family'] = pd.to_numeric(df[fk]).fillna(-1).to_numpy(np.int64)
+    return df, len(classes), ids, aux
 
 
 def _ids(df, key):
@@ -330,7 +338,7 @@ def main():
         (exp / 'cfg.json').write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
     dc, mc, lc, oc, ec = cfg['data'], cfg['model'], cfg['loss'], cfg['optim'], cfg.get('eval', {})
 
-    df, num_classes, ids = load_train_df(dc)
+    df, num_classes, ids, aux = load_train_df(dc)
     counts = np.bincount(df['label'].values, minlength=num_classes)
     global_bs = dc['P'] * dc['K']
     total_steps = int(oc['total_samples'] // global_bs)
