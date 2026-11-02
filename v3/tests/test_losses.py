@@ -76,3 +76,36 @@ def test_batch_negatives_ignore_absent_classes():
                 a.weight[7 * a.k:(7 + 1) * a.k] = x[0, :a.weight.shape[1]]
         after = loss_fn(x, y, CalibratedSim())[0]
         assert (not torch.isclose(before, after)) == should_change, mode
+
+
+def test_siglip_soft_targets_use_global_columns_on_rank1(monkeypatch):
+    """模拟 2 卡、本卡为 rank 1: aux 的列侧必须和 label 一起 gather, 自对掩码落在 rank*n 偏移上。"""
+    import torch.distributed as dist
+    from v3 import losses
+    from v3.time_kernel import TimeKernel
+
+    torch.manual_seed(0)
+    emb = torch.randn(8, 6)
+    label = torch.tensor([0, 0, 1, 1, 0, 0, 1, 1])
+    aux = {'day': torch.tensor([0., 100, 0, 700, 800, 20, 5, 0]), 'family': torch.tensor([1, 2, 1, 2, 3, 3, 1, 2])}
+    full = {'z': torch.nn.functional.normalize(emb, dim=-1), 'y': label, **aux}
+
+    def fake_gather(x):  # 本卡是 rank 1 (后 4 行); 前 4 行来自 rank 0
+        for name, v in (('z', full['z']), ('y', label), ('day', aux['day']), ('family', aux['family'])):
+            if x.shape == v[4:].shape and x.dtype == v.dtype and torch.equal(x, v[4:]):
+                return v
+        raise AssertionError('unexpected gather input')
+
+    monkeypatch.setattr(losses, 'gather_nograd', fake_gather)
+    monkeypatch.setattr(dist, 'is_initialized', lambda: True)
+    monkeypatch.setattr(dist, 'get_rank', lambda: 1)
+    sim, tk = CalibratedSim(), TimeKernel('window', window_days=365.0)
+    local = {k: v[4:] for k, v in aux.items()}
+    got = GatheredSigLIP()(emb[4:], label[4:], sim, aux=local, kernel=tk)
+
+    t, w = tk.pair_targets(label[4:], label, local, aux)
+    w[torch.arange(4), torch.arange(4) + 4] = 0
+    z = full['z']
+    logits = sim.logit_scale.exp() * z[4:] @ z.t() + sim.logit_bias
+    ref = torch.nn.functional.binary_cross_entropy_with_logits(logits, t, weight=w, reduction='sum') / w.sum()
+    assert torch.allclose(got, ref, atol=1e-6)

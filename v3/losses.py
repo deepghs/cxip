@@ -89,7 +89,8 @@ class GatheredSigLIP(nn.Module):
         super().__init__()
         self.gather = gather
 
-    def forward(self, emb, label, sim_module):
+    def forward(self, emb, label, sim_module, aux=None, kernel=None):
+        """aux: 本地 batch 的张量 dict ('day', 'family', ...); kernel: TimeKernel。任一为 None -> 原 0/1 目标。"""
         z = F.normalize(emb.float(), dim=-1)
         if not self.gather:
             z_all, y_all, rank = z, label, 0
@@ -99,8 +100,14 @@ class GatheredSigLIP(nn.Module):
             rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
         offset = rank * len(z)
         logits = sim_module.logit_scale.exp() * z @ z_all.t() + sim_module.logit_bias
-        target = (label[:, None] == y_all[None]).float()
-        self_mask = torch.ones_like(target)
+        soft = aux is not None and kernel is not None
+        if soft:
+            aux_all = dict(aux) if not self.gather else {k: gather_nograd(v) for k, v in aux.items()}
+            target, weight = kernel.pair_targets(label, y_all, aux, aux_all)
+        else:
+            target = (label[:, None] == y_all[None]).float()
+            weight = torch.ones_like(target)
+        self_mask = weight
         idx = torch.arange(len(z), device=z.device)
         self_mask[idx, idx + offset] = 0
         loss = F.binary_cross_entropy_with_logits(logits, target, weight=self_mask, reduction='sum')
@@ -127,12 +134,12 @@ class MatryoshkaLoss(nn.Module):
             if arc_weight > 0 else None
         self.siglip = GatheredSigLIP(siglip_gather)
 
-    def forward(self, emb, label, sim_module):
+    def forward(self, emb, label, sim_module, aux=None, kernel=None):
         # loss 全程 fp32: autocast 会把 cos 的 matmul 降到 bf16, 精度不够分辨 margin
         with torch.autocast(device_type=emb.device.type, enabled=False):
-            return self._forward(emb.float(), label, sim_module)
+            return self._forward(emb.float(), label, sim_module, aux, kernel)
 
-    def _forward(self, emb, label, sim_module):
+    def _forward(self, emb, label, sim_module, aux=None, kernel=None):
         logs, total = {}, 0.0
         if self.arcs is not None:
             y_all = gather_nograd(label) if (self.imprint and self.training) or self.arc_negatives == 'batch' else None
@@ -150,7 +157,7 @@ class MatryoshkaLoss(nn.Module):
                 arc = arc + l
             total = total + self.arc_weight * arc / len(self.dims)
         if self.siglip_weight > 0:  # sim 头只校准完整维度
-            l = self.siglip(emb, label, sim_module)
+            l = self.siglip(emb, label, sim_module, aux, kernel)
             logs['siglip'] = l.detach()
             total = total + self.siglip_weight * l
         return total, logs
