@@ -12,8 +12,12 @@
 5. 全体曲线: R_b = 非 fallback 画师中 n_ab >= min_pairs 的 r_ab 的中位数; (0, 1) + MIDS 上递减等渗回归
    (权重 = 参与画师数) -> GRID。
 6. 经验贝叶斯收缩: n_eff = min(n_ab, n_points_a), v_ab = s²_ab / (n_eff d_a²), τ²_b = max(var_a r - mean_a v, 1e-4),
-   r̃ = w r + (1 - w) R_b, w = τ² / (τ² + v); 无对的桶 r̃ = R_b。n_ab < min_pairs 的桶 s² 用该画师的合并组内方差。
-7. 画师曲线: (0, 1) + MIDS 上递减等渗回归 (权重 n_eff + 1) -> GRID -> 裁到 [0, 1] -> 累计最小值。
+   r̃ = w r + (1 - w) R_b, w = τ² / (τ² + v); 跨度内无对的桶 r̃ = R_b。
+   裁定 R7: n_ab < min_pairs 的桶 s² 用该画师的合并组内方差 (各桶 ddof=1 方差按 n-1 加权; 否则 1 对的桶 s² = 0, w = 1)。
+7. 画师曲线 (裁定 R6, 覆盖 brief 第 6-7 步的跨度外部分): b_s = 最后一个 n_ab > 0 的桶;
+   (0, 1) + MIDS[:b_s+1] 上递减等渗回归 (权重 n_eff + 1, 跨度内的空桶取 R_b、权重 1) -> GRID;
+   t > MIDS[b_s] 时 c(t) = c(MIDS[b_s]) · G(t) / G(MIDS[b_s]) (G = 全体曲线, G(MIDS[b_s]) == 0 时取 0), 即跨度外
+   完全按全体曲线的形状外推 (spec §4.3); 最后裁到 [0, 1] -> 累计最小值。
    (0, 1) 锚点取无穷权重: 等价于不带锚点拟合后裁到 [0, 1] 再接上 (有界等渗回归 = 无界解截断), 所以曲线[0] 恒为 1。
 8. τ: 曲线第一次 <= level 的网格点, 从未降到则为 GRID[-1] = 30 (与 time_kernel 的读法相同)。
 """
@@ -65,8 +69,8 @@ class DriftFit:
 
     @classmethod
     def load(cls, path) -> 'DriftFit':
-        z = np.load(path, allow_pickle=False)
-        kw = {f.name: z[f.name] for f in fields(cls)}
+        with np.load(path, allow_pickle=False) as z:
+            kw = {f.name: z[f.name] for f in fields(cls)}
         kw['global_tau'] = float(kw['global_tau'])
         return cls(**kw)
 
@@ -147,6 +151,18 @@ def _curve(x: np.ndarray, y: np.ndarray, w: np.ndarray) -> np.ndarray:
     iso = np.clip(_pava_dec(y, w), 0.0, 1.0) if len(x) else np.zeros(0)
     c = np.clip(np.interp(GRID, np.concatenate([[0.0], x]), np.concatenate([[1.0], iso])), 0.0, 1.0)
     return np.minimum.accumulate(c).astype(np.float32)
+
+
+def _artist_curve(y: np.ndarray, w: np.ndarray, b_s: int, gcurve: np.ndarray) -> np.ndarray:
+    """裁定 R6: y / w 为 MIDS 上的 r̃ 与权重; 只在 MIDS[:b_s+1] 上做等渗回归, 跨度外按全体曲线 gcurve 的形状外推。"""
+    iso = np.clip(_pava_dec(y[:b_s + 1], w[:b_s + 1]), 0.0, 1.0)
+    t_s = MIDS[b_s]
+    c = np.interp(GRID, np.concatenate([[0.0], MIDS[:b_s + 1]]), np.concatenate([[1.0], iso]))
+    g = np.asarray(gcurve, np.float64)
+    g_s = float(np.interp(t_s, GRID, g))
+    beyond = GRID > t_s
+    c[beyond] = iso[-1] * g[beyond] / g_s if g_s > 0 else 0.0
+    return np.minimum.accumulate(np.clip(c, 0.0, 1.0)).astype(np.float32)
 
 
 def _sample_refs(z, code, day, sel, n_ref, seed):
@@ -230,7 +246,7 @@ def fit_drift(z, artists, day, medium, chars, copys, mono_flag=None, n_ref=2000,
 
     curves = np.repeat(gcurve[None], A, 0)
     for a in np.flatnonzero(~fallback):
-        curves[a] = _curve(MIDS, shrunk[a], n_eff[a] + 1)
+        curves[a] = _artist_curve(shrunk[a], n_eff[a] + 1, int(np.flatnonzero(n[a] > 0)[-1]), gcurve)
     return DriftFit(artists=names, grid=GRID.copy(), curves=curves, global_curve=gcurve,
                     tau=_tau_at_level(GRID, curves, LEVEL), global_tau=float(_tau_at_level(GRID, gcurve, LEVEL)),
                     n_points=n_points, span_years=span, mono_flag=mono_a, fallback=fallback, raw=raw,

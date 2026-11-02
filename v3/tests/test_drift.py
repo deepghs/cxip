@@ -22,11 +22,11 @@ def _artist(rng, omega, n, span=12.0, start=15000, noise=0.03):
 
 
 def _data(spec, seed=0):
-    """spec: [(name, omega, n_images, span)] -> dict of fit_drift 输入 (全部彩色, 无标签)。"""
+    """spec: [(name, omega, n_images, span[, noise])] -> dict of fit_drift 输入 (全部彩色, 无标签)。"""
     rng = np.random.default_rng(seed)
     zs, days, names = [], [], []
-    for name, omega, n, span in spec:
-        z, d = _artist(rng, omega, n, span)
+    for name, omega, n, span, *noise in spec:
+        z, d = _artist(rng, omega, n, span, *noise)
         zs.append(z)
         days.append(d)
         names += [name] * n
@@ -168,6 +168,61 @@ def test_shrinkage():
     raw = np.clip(fit.raw[many][ok], 0, 1)                               # 曲线按定义裁在 [0, 1]
     assert np.max(np.abs(_at_mids(fit.curves[many])[ok] - raw)) < 0.05
     assert np.max(np.abs(fit.curves[many] - fit.global_curve)) > 0.3     # 确实偏离总体
+
+
+def test_shrinkage_sparse_non_fallback():
+    """噪声大 (0.15) 的稀疏画师不 fallback, 走 EB 路径: 在与全体曲线差得多的桶上曲线落在 raw 与全体之间,
+    且点越多越贴近自己的 raw (同 ω, 15 点 vs 40 点)。"""
+    spec = POP[:8] + [('s15', 0.25, 15, 6.0, 0.15), ('s40', 0.25, 40, 6.0, 0.15)]
+    fit = drift.fit_drift(**_data(spec, seed=0))
+    G = _at_mids(fit.global_curve)
+    pulls = {}
+    for name in ('s15', 's40'):
+        a = _row(fit, name)
+        assert not fit.fallback[a]
+        raw = fit.raw[a]
+        far = (fit.n_pairs[a] > 0) & (np.abs(np.nan_to_num(G - raw)) > 0.1)
+        assert far.sum() >= 2
+        pull = np.abs(_at_mids(fit.curves[a]) - raw)[far] / np.abs(G - raw)[far]
+        assert np.all((pull > 0) & (pull < 1)), (name, pull)
+        pulls[name] = pull.mean()
+    assert pulls['s15'] > pulls['s40'], pulls
+
+
+def test_beyond_span_follows_global_shape():
+    """裁定 R6: 跨度外 c(t) / c(t_s) == G(t) / G(t_s), t_s = 最后一个有对的桶的中点。"""
+    spec = POP[:8] + [('short', 0.03, 40, 1.75), ('short_fast', 0.4, 40, 1.75)]
+    fit = drift.fit_drift(**_data(spec))
+    s = np.searchsorted(drift.GRID, 1.5)                                 # 跨度 1.75 年 -> 最后一桶 [1, 2), 中点 1.5
+    assert np.isclose(drift.GRID[s], 1.5)
+    G = fit.global_curve.astype(np.float64)
+    for name in ('short', 'short_fast'):
+        a = _row(fit, name)
+        assert not fit.fallback[a] and np.flatnonzero(fit.n_pairs[a] > 0)[-1] == 3
+        c = fit.curves[a].astype(np.float64)
+        np.testing.assert_allclose(c[s + 1:] / c[s], G[s + 1:] / G[s], atol=1e-5)
+    # 慢画师: 跨度内几乎不变, 跨度外不出现掉到全体水平的断崖 (曲线连续)
+    c = fit.curves[_row(fit, 'short')]
+    assert np.max(np.abs(np.diff(c))) < 0.01
+
+
+def test_observed_buckets_ignore_far_empty_buckets():
+    """裁定 R6: 跨度外空桶的取值 (原来是 R_b, 参与等渗回归) 不影响跨度内的曲线; 等于只在观测桶上拟合。"""
+    rng = np.random.default_rng(3)
+    gcurve = drift._curve(drift.MIDS, np.array([1, .99, .97, .93, .88, .82, .76, .69, .57]), np.ones(9))
+    y = np.array([1.0, .97, .9, .8, .6, .55, .5, .45, .4])
+    w = rng.integers(1, 50, 9).astype(np.float64)
+    b_s = 3
+    obs = drift.GRID <= drift.MIDS[b_s]
+    hi, lo = y.copy(), y.copy()
+    hi[b_s + 1:], lo[b_s + 1:] = 1.0, 0.0                               # 远处空桶取极端值
+    c_hi, c_lo = (drift._artist_curve(v, w, b_s, gcurve) for v in (hi, lo))
+    np.testing.assert_array_equal(c_hi, c_lo)
+    trunc = drift._curve(drift.MIDS[:b_s + 1], y[:b_s + 1], w[:b_s + 1])
+    np.testing.assert_allclose(c_hi[obs], trunc[obs], atol=1e-7)
+    # 全体曲线在跨度外为 0 时取 0
+    c0 = drift._artist_curve(y, w, b_s, np.where(drift.GRID < 1.0, gcurve, 0).astype(np.float32))
+    assert np.all(c0[~obs] == 0) and c0[0] == 1
 
 
 def test_degenerate_artist_uses_global():

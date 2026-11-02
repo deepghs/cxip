@@ -70,7 +70,8 @@ def speeds(fits: dict, min_span: float = 4.0) -> dict:
                      for art, t, sp, npt, fb, mo in zip(f.artists, f.tau, f.span_years, f.n_points, f.fallback,
                                                          f.mono_flag)})
     for (na, fa), (nb, fb) in itertools.combinations(fits.items(), 2):
-        assert (fa.artists == fb.artists).all(), 'models must be fitted on the same artists'
+        assert len(fa.artists) == len(fb.artists) and (fa.artists == fb.artists).all(), \
+            'models must be fitted on the same artists'
         elig = (fa.span_years >= min_span) & ~fa.fallback & ~fb.fallback
         rho = spearmanr(fa.tau[elig], fb.tau[elig]).statistic if elig.sum() >= 3 else None
         out['spearman'][f'{na}-vs-{nb}'] = dict(rho=None if rho is None or np.isnan(rho) else float(rho),
