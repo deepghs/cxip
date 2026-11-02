@@ -76,6 +76,11 @@ class PKBatchSampler(Sampler):
         cross_frac: fraction of P drawn as crossed groups; cross_size: classes per crossed group.
         avoid_same: per-sample values the K samples of a class should not share (< 0 = unknown).
         spread: per-sample numbers the K samples should spread over (< 0 = unknown).
+        time, time_mode, near_days: per-sample time (float days) and a time-anchored pick, mutually
+            exclusive with ``spread``. The class's first candidate (the forced crossed sample if any)
+            is the anchor; the other candidates split into a near pool (|t - t_anchor| <= near_days)
+            and a far pool, each in avoid-preferred order. ``'near'`` takes near first, topped up from
+            far; ``'spread'`` takes K//2 - 1 near and K - K//2 far (the other pool fills a shortfall).
         rank, world_size: distributed slice; P % world_size == 0.
         seed: base seed; call ``set_epoch`` every epoch.
         num_batches: batches per epoch (default len(labels) // (P*K)).
@@ -88,7 +93,8 @@ class PKBatchSampler(Sampler):
                  cross_ids: Sequence[int] | None = None, cross_frac: float = 0.0, cross_size: int = 4,
                  rank: int = 0, world_size: int = 1, seed: int = 0, num_batches: int | None = None,
                  avoid_same: Sequence[int] | None = None, min_count: int = 1, start_batch: int = 0,
-                 spread: Sequence[int] | None = None):
+                 spread: Sequence[int] | None = None, time: Sequence[float] | None = None,
+                 time_mode: str | None = None, near_days: float = 365.0):
         labels = np.asarray(labels, dtype=np.int64)
         if labels.ndim != 1 or (labels < 0).any():
             raise ValueError('labels must be a 1-d array of non-negative ints')
@@ -119,6 +125,18 @@ class PKBatchSampler(Sampler):
         self.spread = None if spread is None else np.asarray(spread, dtype=np.int64)
         if self.spread is not None and len(self.spread) != len(labels):
             raise ValueError('spread must align with labels')
+        if time_mode not in (None, 'near', 'spread'):
+            raise ValueError(f"time_mode must be None, 'near' or 'spread', got {time_mode!r}")
+        self.time_mode, self.near_days = time_mode, float(near_days)
+        self.time = None
+        if time_mode is not None:
+            if self.spread is not None:
+                raise ValueError('time_mode cannot be combined with spread')
+            if time is None:
+                raise ValueError('time_mode requires time')
+            self.time = np.asarray(time, dtype=np.float64)
+            if self.time.shape != labels.shape:
+                raise ValueError('time must align with labels')
 
         # ---- groups of classes
         self.group_members: list[np.ndarray] = []
@@ -260,6 +278,8 @@ class PKBatchSampler(Sampler):
                         seen.add(v)
                     first.append(i)
             cand = np.asarray(first + rest, dtype=np.int64)
+        if self.time is not None and len(cand) > 1:
+            cand = self._time_pick(cand, K)
         if self.spread is not None and len(cand) > K:
             cand = self._spread_pick(cand, K, forced is not None)
         if len(cand) >= K:
@@ -269,6 +289,25 @@ class PKBatchSampler(Sampler):
         while len(out) < K:
             out.extend(reps[:K - len(out)].tolist())
         return out
+
+    def _time_pick(self, cand: np.ndarray, K: int) -> np.ndarray:
+        """Reorder ``cand`` (anchor = first entry) so its first K entries are the anchor plus the
+        near / far picks of ``time_mode``; both pools keep the current (avoid-preferred) order."""
+        anchor, rest = cand[:1], cand[1:]
+        is_near = np.abs(self.time[rest] - self.time[anchor[0]]) <= self.near_days
+        near, far = rest[is_near], rest[~is_near]
+        if self.time_mode == 'near':
+            return np.concatenate([anchor, near, far])
+        want_n, want_f = max(K // 2 - 1, 0), K - K // 2
+        take_n, take_f = min(want_n, len(near)), min(want_f, len(far))
+        # a short pool is made up from the other one (leftovers follow in pool order)
+        lack = want_n + want_f - take_n - take_f
+        if lack > 0:
+            if len(near) > take_n:
+                take_n += min(lack, len(near) - take_n)
+            else:
+                take_f += min(lack, len(far) - take_f)
+        return np.concatenate([anchor, near[:take_n], far[:take_f], near[take_n:], far[take_f:]])
 
     def _spread_pick(self, cand: np.ndarray, K: int, keep_first: bool) -> np.ndarray:
         """Reorder ``cand`` so its first K entries cover the quantile strata of ``spread`` (one per
