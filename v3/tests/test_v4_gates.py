@@ -61,6 +61,20 @@ def _row(md, model):
     raise AssertionError(f'no row {model}\n{md}')
 
 
+def _cells(md, model):
+    """{column header: cell text} of the first (gate) table row of `model`"""
+    lines = md.splitlines()
+    hdr = [c.strip() for c in lines[0].strip('|').split('|')]
+    cells = [c.strip() for c in _row(md, model).strip('|').split('|')]
+    return dict(zip(hdr, cells))
+
+
+def _with(d, key, entry):
+    d = dict(d)
+    d[key] = entry
+    return d
+
+
 def test_mark_ci_directions():
     assert G.mark_ci(0.01, 0.03) == '✓' and G.mark_ci(-0.03, -0.01) == '✗' and G.mark_ci(-0.01, 0.02) == '~'
     assert G.mark_ci(-0.03, -0.01, better='low') == '✓' and G.mark_ci(0.01, 0.03, better='low') == '✗'
@@ -68,6 +82,18 @@ def test_mark_ci_directions():
     assert G.mark_ci(-0.04, -0.02, thr=-0.05) == '✓' and G.mark_ci(-0.08, -0.055, thr=-0.05) == '✗'
     assert G.mark_ci(-0.08, -0.03, thr=-0.05) == '~'
     assert G.mark_ci(None, None) == '' and G.mark_ci(float('nan'), 0.1) == ''
+    # R8 non-inferiority ("not higher" / "not lower") mode: point decides the pass, CI decides the fail
+    ni = dict(noninf=True)
+    assert G.mark_ci(-0.01, 0.02, 'low', point=0.0, **ni) == '✓'            # point <= 0, CI crosses 0 -> pass
+    assert G.mark_ci(-0.03, -0.01, 'low', point=-0.02, **ni) == '✓'
+    assert G.mark_ci(-0.01, 0.02, 'low', point=0.005, **ni) == '~'          # point > 0 but CI crosses 0
+    assert G.mark_ci(0.01, 0.03, 'low', point=0.02, **ni) == '✗'            # CI lo > 0
+    assert G.mark_ci(-0.09, 0.01, 'high', -0.05, point=-0.04, **ni) == '✓'  # G5: point >= -0.05, wide CI
+    assert G.mark_ci(-0.09, 0.01, 'high', -0.05, point=-0.06, **ni) == '~'
+    assert G.mark_ci(-0.07, -0.055, 'high', -0.05, point=-0.06, **ni) == '✗'
+    assert G.mark_ci(-0.01, 0.02, 'low', **ni) == ''                        # no point -> no mark
+    # default (strict) mode is unchanged by noninf: G1 / G3-vs-release keep the CI-excludes-0 rule
+    assert G.mark_ci(-0.01, 0.02, 'low', point=-0.001) == '~' and G.mark_ci(-0.01, 0.02, point=0.005) == '~'
 
 
 def test_gate_marks():
@@ -87,12 +113,29 @@ def test_gate_marks():
     # bias thresholds: I_content 0.091 -> ✗, I_char 0.035 -> ✓ (<=)
     row4 = _row(G.gate_table(_mk(_good_diffs('x')), dict(BIAS, x=(0.091, 0.035))), 'x')
     assert '0.091 ✗' in row4 and '0.035 ✓' in row4
-    # inject AUROC vs 0.8 on its own CI: CI straddles 0.8 -> '~'; below -> ✗
-    assert '0.790 [0.770, 0.810] ~' in _row(G.gate_table(_mk(_good_diffs('x'), auroc=(0.79, 0.77, 0.81)), BIAS), 'x')
-    assert '0.700 [0.680, 0.720] ✗' in _row(G.gate_table(_mk(_good_diffs('x'), auroc=(0.7, 0.68, 0.72)), BIAS), 'x')
-    # G2: paired diff vs kaloscope lower is better; crossing 0 -> '~'
-    row5 = _row(G.gate_table(_mk(_good_diffs('x'), {f'x-vs-{KAL}': {'max_cross_f1_loss': _d(0.0, -0.01, 0.01)}}), BIAS), 'x')
-    assert '+0.0000 [-0.0100, +0.0100] ~' in row5
+    # inject AUROC >= 0.8 is an absolute threshold judged on the point estimate only (no '~')
+    for au, mk in (((0.79, 0.77, 0.81), '✗'), ((0.8, 0.7, 0.9), '✓'), ((0.7, 0.68, 0.72), '✗'), ((0.85, 0.7, 0.9), '✓')):
+        c = _cells(G.gate_table(_mk(_good_diffs('x'), auroc=au), BIAS), 'x')['G3 B1 inject_auroc/bad_date (>=0.8)']
+        assert c.endswith(mk) and f'[{au[1]:.3f}, {au[2]:.3f}]' in c, (au, c)
+    # G2 vs kaloscope (not higher): point 0.0 with CI crossing 0 -> ✓ (R8); CI lo > 0 -> ✗; point > 0 crossing -> ~
+    for e, mk in ((_d(0.0, -0.01, 0.01), '✓'), (_d(0.02, 0.01, 0.03), '✗'), (_d(0.005, -0.01, 0.02), '~'),
+                  (_d(-0.02, -0.03, -0.01), '✓')):
+        r = _mk(_good_diffs('x'), {f'x-vs-{KAL}': {'max_cross_f1_loss': e}})
+        assert _cells(G.gate_table(r, BIAS), 'x')['G2 Δ kal'].endswith(' ' + mk), (e, mk)
+    # G3 date_mae vs kaloscope is "not higher" (point <= 0 passes) but vs release stays strict (significance)
+    d = _with(_good_diffs('x'), ('bench2_b1', f'x-vs-{KAL}', 'date_mae'), _d(-0.001, -0.01, 0.02))
+    d = _with(d, ('bench2_b1', f'x-vs-{REL}', 'date_mae'), _d(-0.001, -0.01, 0.02))
+    c = _cells(G.gate_table(_mk(d), BIAS), 'x')
+    assert c['G3 B1 date_mae Δ kal'].endswith('✓') and c['G3 B1 date_mae Δ rel'].endswith('~')
+    # G4 FPR vs release (not higher): point <= 0 with CI crossing 0 -> ✓; lo > 0 -> ✗
+    d = _with(_good_diffs('x'), ('bench2_b1', f'x-vs-{REL}', FPR_K), _d(-0.0001, -0.001, 0.001))
+    d = _with(d, ('bench2_b2', f'x-vs-{REL}', FPR_K), _d(0.002, 0.001, 0.003))
+    c = _cells(G.gate_table(_mk(d), BIAS), 'x')
+    assert c['G4 B1 same_char_fpr Δ rel'].endswith('✓') and c['G4 B2 same_char_fpr Δ rel'].endswith('✗')
+    # G5 (not lower than -0.05): point -0.04 with a wide CI -> ✓; point -0.06 wide CI -> ~; CI hi < -0.05 -> ✗
+    for e, mk in ((_d(-0.04, -0.09, 0.01), '✓'), (_d(-0.06, -0.09, -0.03), '~'), (_d(-0.06, -0.07, -0.055), '✗')):
+        d = _with(_good_diffs('x'), ('bench2_b1', f'x-vs-{REL}', 'recall@1e-3/>=6y'), e)
+        assert _cells(G.gate_table(_mk(d), BIAS), 'x')['G5 B1 recall>=6y Δ rel (>=-0.05)'].endswith(' ' + mk), (e, mk)
 
 
 def test_gate_table_missing_and_ref_cells():
@@ -136,7 +179,7 @@ def test_seed_noise():
     a1, a2 = _row(md, 'A1'), _row(md, 'A2')
     assert '+0.0050 ≈' in a1                                    # |Δ| = 0.005 < 0.006 -> noise
     assert '≈' not in a2 and '+0.0300' in a2                    # |Δ| = 0.03 -> real
-    assert 'S' in md.splitlines()[0] or 'S' in md
+    assert 'S' in md.splitlines()[0]
     r2 = _abl_results(0.007)
     assert '≈' not in _row(G.ablation_table(r2, 'A0', {}, seed_pair=('A0', 'A0s1')), 'A1')   # 0.007 > 0.006
     assert '≈' not in G.ablation_table(r, 'A0', {})                                          # no seed pair -> no marks
@@ -220,3 +263,44 @@ def test_eval_exp_script_usage_and_bad_args(tmp_path):
     assert _run_sh(tmp_path / 'a', [6, 7, None])[0].returncode == 64
     assert _run_sh(tmp_path / 'b', [6, 6, None, 'n1'])[0].returncode == 64
     assert _run_sh(tmp_path / 'c', [6, 7, '/nonexistent/exp', 'n1'])[0].returncode == 1
+
+
+FPR_K = 'same_char_fpr@fpr1e-3'
+
+
+def _cells_abl(md, model):
+    lines = [ln for ln in md.splitlines() if ln.startswith('| ')]
+    hdr = [c.strip() for c in lines[0].strip('|').split('|')]
+    row = next(ln for ln in lines if ln.startswith(f'| {model} |'))
+    return dict(zip(hdr, [c.strip() for c in row.strip('|').split('|')]))
+
+
+def test_seed_noise_floor_only_for_prauc_scale_metrics():
+    """R9: 0.006 floor for S / pr_auc / map_at_r / recall keys; same_char_fpr and I_* use |A0 - A0s1| alone"""
+    pts = {}
+    for s in ('bench2_b1', 'bench2_b2'):
+        for k in METRICS:
+            pts[(s, 'A0', k)], pts[(s, 'A0s1', k)] = 0.5, 0.502                     # pair differs by 0.002 everywhere
+            pts[(s, 'A1', k)] = 0.504                                                # |Δ| = 0.004
+        pts[(s, 'A0', FPR_K)], pts[(s, 'A0s1', FPR_K)] = 0.010, 0.0102
+        pts[(s, 'A1', FPR_K)] = 0.0105                                              # Δ = 0.0005 vs pair diff 0.0002
+        pts[(s, 'A2', FPR_K)] = 0.0101                                              # Δ = 0.0001 < pair diff
+    r = _results(['A0', 'A0s1', 'A1', 'A2'], points=pts)
+    assert G.seed_noise(r, 'A0', 'A0s1', 'bench2_b1', 'pr_auc/<1y') == pytest.approx(0.006)
+    assert G.seed_noise(r, 'A0', 'A0s1', 'bench2_b1', 'map_at_r/1y') == pytest.approx(0.006)
+    assert G.seed_noise(r, 'A0', 'A0s1', 'bench2_b1', 'recall@1e-3/>=6y') == pytest.approx(0.006)
+    assert G.seed_noise(r, 'A0', 'A0s1', 'bench2_b1', FPR_K) == pytest.approx(0.0002)   # no floor
+    bias = {'A0': (0.100, 0.040), 'A0s1': (0.103, 0.0405), 'A1': (0.1025, 0.0402), 'A2': (0.1005, 0.0401)}
+    rows = {x['model']: x for x in G.ablation_rows(r, 'A0', bias, ('A0', 'A0s1'))}
+    cols = list(G.ABL_COLS)
+    iF, iC, iI, iS = cols.index('B1 same_char_fpr'), cols.index('I_content'), cols.index('I_char'), cols.index('S')
+    nz = rows['A1']['noise']
+    assert nz[iS] == pytest.approx(0.006) and nz[iF] == pytest.approx(0.0002)
+    assert nz[iC] == pytest.approx(0.003) and nz[iI] == pytest.approx(0.0005)            # |A0 - A0s1|, unfloored
+    md = G.ablation_table(r, 'A0', bias, ('A0', 'A0s1'))
+    a1, a2 = _cells_abl(md, 'A1'), _cells_abl(md, 'A2')
+    assert not a1['B1 same_char_fpr'].endswith('≈')          # 0.0005 > 0.0002: real despite being << 0.006
+    assert a2['B1 same_char_fpr'].endswith('≈')              # 0.0001 < 0.0002
+    assert a1['B1 pr_auc/<1y'].endswith('≈')                 # 0.004 < floor 0.006
+    assert a1['I_content'].endswith('≈') and a1['I_char'].endswith('≈')     # |ΔI| 0.0025 < 0.003, 0.0002 < 0.0005
+    assert a2['I_content'].endswith('≈') and a2['I_char'].endswith('≈')     # 0.0005 < 0.003, 0.0001 < 0.0005

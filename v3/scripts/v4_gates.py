@@ -5,15 +5,20 @@
       [--bias NAME=<suite.json | const:I_content,I_char> ...] [--seed-pair A0 A0s1] --out gates.md
 
 RESULTS = bench2_eval 的输出; 门槛表需要 `--refs v3_release kaloscope` 跑出的配对差 (diff['{m}-vs-{r}']).
-  门槛表: 每个模型一行, 每格 = 数值 [lo, hi] + 标记; ✓ 通过, ✗ 未通过, ~ CI 跨过判据 (跨 0 或跨阈值, 无结论).
-    G1 B1 上 pr_auc/<1y, pr_auc/1-3y, map_at_r/1y 相对 v3_release 的差; B2 上同三项相对 kaloscope 的差 (差的 CI > 0 为 ✓)
-    G2 max_cross_f1_loss 及相对 kaloscope 的配对差 (越低越好: CI < 0 为 ✓)
-    G3 B1 date_mae 相对 v3_release / kaloscope 的差 (CI < 0 为 ✓); B1 inject_auroc/bad_date 的 CI 对 0.8 (CI 下限 > 0.8 为 ✓)
-    G4 B1 / B2 same_char_fpr@fpr1e-3 相对 v3_release 的差 (CI < 0 为 ✓); I_content <= 0.09, I_char <= 0.035 (只有点值)
-    G5 B1 recall@1e-3/>=6y 相对 v3_release 的差 (CI 下限 > -0.05 为 ✓, 上限 < -0.05 为 ✗)
+  门槛表: 每个模型一行, 每格 = 数值 [lo, hi] + 标记 (ruling R8; 标记只是判读, 数字不变):
+    "显著" 型 (G1 的六格, G3 的 date_mae 相对 v3_release): 差的 CI 排除 0 -> ✓ (CI 全在好的一侧), ✗ (全在坏的一侧), ~ (CI 跨 0).
+    "不高于 / 不低于" 型 (非劣): 越低越好的 (G2 相对 kaloscope, G3 date_mae 相对 kaloscope, G4 的 same_char_fpr 相对
+      v3_release): 点估计 <= 0 -> ✓; CI 下限 > 0 -> ✗; 否则 ~.
+      G5 (B1 recall@1e-3/>=6y 相对 v3_release, 不低于 -0.05): 点估计 >= -0.05 -> ✓; CI 上限 < -0.05 -> ✗; 否则 ~.
+    绝对阈值 (只看点估计, 没有 ~): inject_auroc/bad_date >= 0.8, I_content <= 0.09, I_char <= 0.035.
+    G1 B1 上 pr_auc/<1y, pr_auc/1-3y, map_at_r/1y 相对 v3_release 的差; B2 上同三项相对 kaloscope 的差
+    G2 max_cross_f1_loss 及相对 kaloscope 的配对差; G3 B1 date_mae 相对 v3_release / kaloscope 的差, B1 inject_auroc/bad_date
+    G4 B1 / B2 same_char_fpr@fpr1e-3 相对 v3_release 的差, I_content, I_char (只有点值)
   前五列 G1..G5 是每个门槛的汇总: 有 ✗ -> ✗, 否则有 ~ -> ~, 否则 ✓; 没有可判的格子 -> —.
   消融对比表 (相对 --ref): S = mean(B1, B2 的 Δpr_auc/<1y 与 Δpr_auc/1-3y) (点估计), G4 / G5 的关键差;
-    给了 --seed-pair A B: 种子噪声 = max(|A − B|, 0.006) (逐指标, 取两个模型在该指标上的点值), |Δ| 小于它的差标 "≈".
+    给了 --seed-pair A B: 种子噪声 (逐指标, 取两个模型在该指标上的点值) |Δ| 小于它的差标 "≈".
+      ruling R9: 0.006 的下限只用于 PR-AUC / MAP / 召回量级的指标 (S, pr_auc/*, map_at_r/*, recall@*): max(|A − B|, 0.006);
+      same_char_fpr, I_content, I_char 的噪声就是 |A − B| (没有下限, 0.006 会淹没 ~0.01 量级的 FPR 和 I).
     相对 --ref 的差优先取 results 里已有的 diff['{m}-vs-{ref}'] 点估计, 没有就用两个模型点估计之差 (完全等价).
 """
 from __future__ import annotations
@@ -28,7 +33,7 @@ from v3.scripts.bench2_eval import _num
 
 REL, KAL = 'v3_release', 'kaloscope'
 B1, B2 = 'bench2_b1', 'bench2_b2'
-NOISE_FLOOR = 0.006
+NOISE_FLOOR = 0.006      # ruling R9: 只用于 S 和 pr_auc / map_at_r / recall 量级的指标, 见 noise_floor()
 I_CONTENT_MAX, I_CHAR_MAX = 0.09, 0.035
 AUROC_MIN = 0.8
 G5_MIN = -0.05
@@ -44,11 +49,19 @@ def _ok(x) -> bool:
 
 
 # ----------------------------------------------------------------------------------------------- 标记
-def mark_ci(lo, hi, better: str = 'high', thr: float = 0.0) -> str:
-    """CI [lo, hi] 对判据 thr: better='high' (越大越好) lo > thr -> ✓, hi < thr -> ✗; better='low' 反之; 其余 ~.
-    任一端无效 -> '' (不标)."""
+def mark_ci(lo, hi, better: str = 'high', thr: float = 0.0, point=None, noninf: bool = False) -> str:
+    """CI [lo, hi] 对判据 thr 的标记 (ruling R8). 任一端无效 -> '' (不标).
+    默认 ("显著" 型): better='high' lo > thr -> ✓, hi < thr -> ✗; better='low' 反之; 其余 ~ (CI 跨过 thr).
+    noninf=True ("不高于 / 不低于" 型, 需要 point): better='low' point <= thr -> ✓, lo > thr -> ✗; better='high'
+    point >= thr -> ✓, hi < thr -> ✗; 其余 ~."""
     if not (_ok(lo) and _ok(hi)):
         return ''
+    if noninf:
+        if not _ok(point):
+            return ''
+        if better == 'low':
+            return '✓' if point <= thr else '✗' if lo > thr else '~'
+        return '✓' if point >= thr else '✗' if hi < thr else '~'
     if better == 'low':
         return '✓' if hi < thr else '✗' if lo > thr else '~'
     return '✓' if lo > thr else '✗' if hi < thr else '~'
@@ -115,12 +128,17 @@ def delta(res: dict, s: str, m: str, r: str, k: str) -> float | None:
     return None
 
 
+def noise_floor(k: str) -> float:
+    """ruling R9: 0.006 的下限只给 PR-AUC / MAP / 召回量级的指标 (pr_auc/*, map_at_r/*, recall@*); 其余 (same_char_fpr 等) 为 0"""
+    return NOISE_FLOOR if k.startswith(('pr_auc', 'map_at_r', 'recall@')) else 0.0
+
+
 def seed_noise(res: dict, a: str, b: str, s: str, k: str) -> float:
-    """种子噪声 = max(|a − b| (该指标的点值), 0.006)"""
+    """种子噪声 = max(|a − b| (该指标的点值), noise_floor(k))"""
     pa, pb = _entry(res, s, a, k), _entry(res, s, b, k)
     if not (pa and pb and _ok(pa.get('point')) and _ok(pb.get('point'))):
         raise ValueError(f'seed pair {a}/{b}: no {s} {k}')
-    return max(abs(float(pa['point']) - float(pb['point'])), NOISE_FLOOR)
+    return max(abs(float(pa['point']) - float(pb['point'])), noise_floor(k))
 
 
 # ----------------------------------------------------------------------------------------------- 门槛表
@@ -134,11 +152,11 @@ def gate_row(res: dict, m: str, bias: dict, rel: str = REL, kal: str = KAL) -> t
     groups = {g: [] for g in ('G1', 'G2', 'G3', 'G4', 'G5')}
     cells = []
 
-    def diff_cell(g, d, better, thr=0.0, ref_name=None):
+    def diff_cell(g, d, better, thr=0.0, ref_name=None, noninf=False):
         if ref_name == m:
             cells.append('(ref)')
             return
-        mk = mark_ci(d.get('lo'), d.get('hi'), better, thr) if d else ''
+        mk = mark_ci(d.get('lo'), d.get('hi'), better, thr, d.get('point'), noninf) if d else ''
         groups[g].append(mk)
         cells.append(_fmt(d, mk))
 
@@ -146,15 +164,15 @@ def gate_row(res: dict, m: str, bias: dict, rel: str = REL, kal: str = KAL) -> t
         for k in G1_METRICS:
             diff_cell('G1', _diff(res, s, m, r, k), 'high', ref_name=r)
     cells.append(_fmt(res.get('threshold_transfer', {}).get(m, {}).get('max_cross_f1_loss'), signed=False))   # G2
-    diff_cell('G2', _tt_diff(res, m, kal), 'low', ref_name=kal)
-    for r in (rel, kal):                                                  # G3
-        diff_cell('G3', _diff(res, B1, m, r, 'date_mae'), 'low', ref_name=r)
+    diff_cell('G2', _tt_diff(res, m, kal), 'low', ref_name=kal, noninf=True)
+    diff_cell('G3', _diff(res, B1, m, rel, 'date_mae'), 'low', ref_name=rel)                    # "显著" 型
+    diff_cell('G3', _diff(res, B1, m, kal, 'date_mae'), 'low', ref_name=kal, noninf=True)       # 不高于 kaloscope
     a = _entry(res, B1, m, 'inject_auroc/bad_date')
-    mk = mark_ci(a.get('lo'), a.get('hi'), 'high', AUROC_MIN) if a else ''
+    mk = ('✓' if a['point'] >= AUROC_MIN else '✗') if a and _ok(a.get('point')) else ''     # 绝对阈值: 只看点估计
     groups['G3'].append(mk)
     cells.append(_fmt(a, mk, signed=False))
     for s in (B1, B2):                                                    # G4
-        diff_cell('G4', _diff(res, s, m, rel, FPR), 'low', ref_name=rel)
+        diff_cell('G4', _diff(res, s, m, rel, FPR), 'low', ref_name=rel, noninf=True)
     for v, lim in zip(bias.get(m, (None, None)), (I_CONTENT_MAX, I_CHAR_MAX)):
         if _ok(v):
             mk = '✓' if v <= lim else '✗'
@@ -162,7 +180,7 @@ def gate_row(res: dict, m: str, bias: dict, rel: str = REL, kal: str = KAL) -> t
             cells.append(f'{v:.3f} {mk}')
         else:
             cells.append('—')
-    diff_cell('G5', _diff(res, B1, m, rel, REC6), 'high', G5_MIN, ref_name=rel)   # G5
+    diff_cell('G5', _diff(res, B1, m, rel, REC6), 'high', G5_MIN, ref_name=rel, noninf=True)   # G5
     return [_glyph(v) for v in groups.values()], cells
 
 
@@ -175,7 +193,9 @@ CELLS = ('G1 B1 pr_auc/<1y Δ rel', 'G1 B1 pr_auc/1-3y Δ rel', 'G1 B1 map@R/1y 
 
 def _legend(rel: str, kal: str) -> list[str]:
     return [f'rel = {rel}, kal = {kal}; Δ = 模型 − 参照, 方括号 = 按画师 bootstrap 95% CI; 标记: ✓ 通过, ✗ 未通过, '
-            '~ CI 跨过判据 (跨 0 或跨阈值), (ref) = 模型就是参照, — = 缺数据. G1..G5 列是汇总 (有 ✗ -> ✗, 否则有 ~ -> ~).']
+            '~ 无结论 (CI 跨过判据). 显著型 (G1, G3 date_mae vs rel): ✓ = CI 排除 0 且在好的一侧. 不高于 / 不低于型 (G2, G3 vs kal, '
+            'G4 FPR; G5 阈值 -0.05): ✓ = 点估计满足, ✗ = CI 整个在坏的一侧. 绝对阈值 (AUROC >= 0.8, I_content, I_char) 只看点估计. '
+            '(ref) = 模型就是参照, — = 缺数据. G1..G5 列是汇总 (有 ✗ -> ✗, 否则有 ~ -> ~).']
 
 
 def gate_table(res: dict, bias: dict, rel: str = REL, kal: str = KAL) -> str:
@@ -205,13 +225,14 @@ def ablation_rows(res: dict, ref: str, bias: dict, seed_pair: tuple | None = Non
     if seed_pair:
         a, b = seed_pair
         sa, sb = _s_abs(res, a), _s_abs(res, b)
-        noise[0] = max(abs(sa - sb), NOISE_FLOOR) if sa is not None and sb is not None else None
+        noise[0] = (max(abs(sa - sb), NOISE_FLOOR)                    # S: PR-AUC 量级, 有下限
+                    if sa is not None and sb is not None else None)
         for i, key in enumerate(_ABL_KEYS):
             if isinstance(key, tuple):
                 noise[i] = seed_noise(res, a, b, *key)
             elif key in ('I_content', 'I_char') and a in bias and b in bias:
                 j = 0 if key == 'I_content' else 1
-                noise[i] = max(abs(bias[a][j] - bias[b][j]), NOISE_FLOOR)
+                noise[i] = abs(bias[a][j] - bias[b][j])          # R9: I_* 没有下限
     rows = []
     for m in res['models']:
         if m == ref:
@@ -240,7 +261,8 @@ def ablation_table(res: dict, ref: str, bias: dict, seed_pair: tuple | None = No
         lines.append('| ' + ' | '.join([r['model'], *cells]) + ' |')
     note = (f'Δ = 模型 − {ref} (点估计); S = mean(B1, B2 的 Δpr_auc/<1y 与 Δpr_auc/1-3y); I_* 的 Δ 为偏置探针值之差.')
     if seed_pair:
-        note += (f' ≈ : |Δ| < 种子噪声 = max(|{seed_pair[0]} − {seed_pair[1]}|, {NOISE_FLOOR}) (逐指标), 差异不下结论.')
+        note += (f' ≈ : |Δ| < 种子噪声 = |{seed_pair[0]} − {seed_pair[1]}| (逐指标; S 和 PR-AUC / MAP / 召回类指标取 max(., {NOISE_FLOOR}), '
+                 'FPR 和 I_* 无下限), 差异不下结论.')
     else:
         note += ' 未给 --seed-pair, 不做种子噪声标记.'
     return '\n'.join(lines + ['', note])
@@ -252,7 +274,8 @@ def main(argv=None):
     ap.add_argument('--results', required=True)
     ap.add_argument('--ref', required=True, help='消融对比表的参照模型 (如 A0)')
     ap.add_argument('--bias', action='append', default=[], metavar='NAME=SPEC',
-                    help='NAME=<suite.json | const:I_content,I_char>, 可重复')
+                    help='NAME=<suite.json | const:I_content,I_char>, 可重复. 没给时 v3_release 默认 const:0.087,0.031, '
+                         'kaloscope 默认 kaloscope3/bias_proj256.json (文件存在时)')
     ap.add_argument('--seed-pair', nargs=2, metavar=('A0', 'A0S1'))
     ap.add_argument('--release-name', default=REL)
     ap.add_argument('--kaloscope-name', default=KAL)
@@ -272,6 +295,10 @@ def main(argv=None):
     for m, spec in DEFAULT_BIAS.items():
         if m in names and m not in bias and (spec.startswith('const:') or Path(spec).is_file()):
             bias[m] = load_bias(spec)
+    miss = [m for m in names if m not in bias]
+    if miss:
+        print(f'[v4_gates] warning: no bias (I_content / I_char) for {miss}: G4 I cells and ablation ΔI show "—"; '
+              'pass --bias NAME=<exp>/eval/suite.json', file=sys.stderr)
     md = '\n'.join([
         f'## CSIP v4 gates ({res.get("split", "?")}, n_boot={res.get("n_boot", "?")}, refs={res.get("refs")})', '',
         gate_table(res, bias, a.release_name, a.kaloscope_name), '',
