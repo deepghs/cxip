@@ -28,7 +28,7 @@
 评测全部复用 P0 的 `bench2_eval`。本计划只加两样：多参照配对差，以及一张 G1-G5 门槛表。
 
 **Tech Stack：**
-- Python 3 (`/home/ubuntu/miniconda3/envs/cxip/bin/python`，下文记作 `$PY`)；
+- Python 3 (`/home/rainbowneko/miniconda3/envs/cxip/bin/python`，下文记作 `$PY`)；
 - torch / torchrun (DDP, NCCL)；
 - numpy / pandas / pyarrow / scikit-learn (`IsotonicRegression`) / scipy；
 - Pillow；

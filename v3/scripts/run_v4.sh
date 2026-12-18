@@ -11,7 +11,7 @@ fi
 GPUS=$1; PORT=$2; NAME=$3; shift 3
 WT=/data/neko/cxip-wt/csip-v4-plan2
 EXPS=/scratch/cxip_v4/exps
-PY=/home/ubuntu/miniconda3/envs/cxip/bin
+PY=/home/rainbowneko/miniconda3/envs/cxip/bin
 CFG=v3/configs/csip_v4_base.py
 cd "$WT" || exit 1
 

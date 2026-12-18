@@ -13,7 +13,7 @@ if [[ $# -ne 4 ]]; then
 fi
 GA=$1; GB=$2; EXP=${3%/}; NAME=$4
 WT=/data/neko/cxip-wt/csip-v4-plan2
-PY=/home/ubuntu/miniconda3/envs/cxip/bin/python
+PY=/home/rainbowneko/miniconda3/envs/cxip/bin/python
 ROOT=${V4_EVAL_ROOT:-/scratch/cxip_v4/eval/bench2_v1}
 LOGS=${V4_LOGS:-/scratch/cxip_v4/logs}
 OUT="$ROOT/$NAME"

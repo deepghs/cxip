@@ -4,7 +4,7 @@
 # 完成写 DONE, 失败写 FAILED (删掉标记即可重跑)。
 Q=$1; ROOT=$2; GPUS=${3:-4,5,6,7}; CFG=${4:-v3/configs/ccip_p1_base.py}
 NP=$(echo "$GPUS" | tr ',' '\n' | wc -l)
-PY=/home/ubuntu/miniconda3/envs/cxip/bin
+PY=/home/rainbowneko/miniconda3/envs/cxip/bin
 cd /data/neko/cxip || exit 1
 while true; do
   line=""

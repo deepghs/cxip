@@ -25,7 +25,7 @@
 所有 PR 类指标和按画师的 bootstrap 都由这些直方图加权求和得到。逐图指标 (年代误差、MAP@R、注入 AUROC) 先按画师汇总，再做加权平均。
 
 **Tech Stack：**
-- Python 3 (`/home/ubuntu/miniconda3/envs/cxip/bin/python`)；
+- Python 3 (`/home/rainbowneko/miniconda3/envs/cxip/bin/python`)；
 - pandas / pyarrow / DuckDB / numpy / torch (CPU)；
 - neko-data (`neko_data.build.job.BuildJob`)；
 - Pillow；
@@ -37,7 +37,7 @@
 ## Global Constraints
 
 - 所有 python 命令都显式设 `CUDA_VISIBLE_DEVICES`：CPU 任务设为空，GPU 任务只能用 4-7 号卡。用 GPU 前先跑 `nvidia-smi`，把占用情况给用户看并得到确认。
-- 运行方式：`cd /data/neko/cxip && CUDA_VISIBLE_DEVICES= PYTHONPATH=. /home/ubuntu/miniconda3/envs/cxip/bin/python ...`。测试用 `... -m pytest v3/tests/<file> -q`。
+- 运行方式：`cd /data/neko/cxip && CUDA_VISIBLE_DEVICES= PYTHONPATH=. /home/rainbowneko/miniconda3/envs/cxip/bin/python ...`。测试用 `... -m pytest v3/tests/<file> -q`。
 - 新数据、特征一律放 `/scratch/cxip_v4/` (下文记作 `V4`)。不写大量小文件，图片一律打包进 tar。
 - 所有构建脚本在输出目录已有 `manifest.json` 时直接退出 (`sys.exit`)，要换数据就升版本号，不覆盖。
 - 不删除任何已有数据。确实要删时，先列清单，得到用户确认后再删。
