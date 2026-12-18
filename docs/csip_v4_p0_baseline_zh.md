@@ -665,7 +665,7 @@ B3 test 上的 PR-AUC：
 - 本文 §3 的表和 §4 的阈值迁移表由仓库里的 `v3.scripts.bench2_tables` 从结果 JSON 生成 (命令见下)；
 - near_style 注入名单：`/scratch/cxip_v4/data/bench2_v1/inject/bench2_{b1,b2}_near_style.parquet` + `manifest_near_style.json`。
 
-**数据阶段命令** (仓库根目录，`PY=/home/ubuntu/miniconda3/envs/cxip/bin/python`；均为纯 CPU，`CUDA_VISIBLE_DEVICES=`)：
+**数据阶段命令** (仓库根目录，`PY=/home/rainbowneko/miniconda3/envs/cxip/bin/python`；均为纯 CPU，`CUDA_VISIBLE_DEVICES=`)：
 - 命令取自各模块的 docstring；
 - `resize` 的 workers 数取自 `/scratch/cxip_v4/logs/{dbv2,pixiv_v1}.log`；
 - 长任务用 nohup 跑，日志写到 `/scratch/cxip_v4/logs/`。

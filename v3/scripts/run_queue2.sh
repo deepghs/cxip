@@ -7,7 +7,7 @@
 Q=$1; GPUS=${2:-4,5,6,7}
 EXPS=/data/neko/cxip_v3/exps
 NP=$(echo "$GPUS" | tr ',' '\n' | wc -l)
-PY=/home/ubuntu/miniconda3/envs/cxip/bin
+PY=/home/rainbowneko/miniconda3/envs/cxip/bin
 cd /data/neko/cxip || exit 1
 while true; do
   while pgrep -f "torchrun.*-m v3.train_" > /dev/null; do sleep 30; done
