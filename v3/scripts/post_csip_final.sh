@@ -4,7 +4,7 @@
 #   2. 评测 (GPU 5, 与 watcher 串行): crop 套件 + native (EMA) + native (非 EMA)
 # 注意: 本脚本命令行里不能出现评测模块名 (见 eval_native.sh)。
 E=/data/neko/cxip_v3/exps/final/csip_teacher_v1
-PY=/home/ubuntu/miniconda3/envs/cxip/bin/python
+PY=/home/rainbowneko/miniconda3/envs/cxip/bin/python
 PAT="^$PY -m v3[.]eval_exp"
 Q=/data/neko/cxip/v3/configs/queue_main.txt
 cd /data/neko/cxip || exit 1

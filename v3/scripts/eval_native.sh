@@ -4,7 +4,7 @@
 # 注意: 本脚本的命令行里不能出现评测模块名, 否则 eval_watch2.sh 的 pgrep 会把它当成评测进程而一直等待。
 GPU=$1; shift
 cd /data/neko/cxip || exit 1
-PAT="^/home/ubuntu/miniconda3/envs/cxip/bin/python -m v3[.]eval_exp"
+PAT="^/home/rainbowneko/miniconda3/envs/cxip/bin/python -m v3[.]eval_exp"
 for d in "$@"; do
   d=${d%/}
   [[ -f "$d/eval_native/suite.json" ]] && continue
@@ -12,7 +12,7 @@ for d in "$@"; do
   while pgrep -f "$PAT" > /dev/null; do sleep 20; done
   echo "$(date +%T) native $d"
   mkdir -p "$d/eval_native"
-  CUDA_VISIBLE_DEVICES=$GPU /home/ubuntu/miniconda3/envs/cxip/bin/python -m v3.eval_exp "$d" --protocol native_full \
+  CUDA_VISIBLE_DEVICES=$GPU /home/rainbowneko/miniconda3/envs/cxip/bin/python -m v3.eval_exp "$d" --protocol native_full \
     --no-bias --sets test100_0918 csip_eval_public > "$d/eval_native/stdout.log" 2>&1 || echo "FAILED $d"
   grep '^{' "$d/eval_native/stdout.log" | tail -n 1 | cut -c1-400
 done

@@ -12,7 +12,7 @@ while true; do
       [[ -f "$d/eval/suite.json" ]] && continue
       echo "$(date +%T) eval $root/$n"
       mkdir -p "$d/eval"
-      CUDA_VISIBLE_DEVICES=$GPU /home/ubuntu/miniconda3/envs/cxip/bin/python -m v3.eval_exp "$d" > "$d/eval/stdout.log" 2>&1 \
+      CUDA_VISIBLE_DEVICES=$GPU /home/rainbowneko/miniconda3/envs/cxip/bin/python -m v3.eval_exp "$d" > "$d/eval/stdout.log" 2>&1 \
         || touch "$d/eval/FAILED"
       grep '^{' "$d/eval/stdout.log" | tail -n 1 | cut -c1-400
     done
